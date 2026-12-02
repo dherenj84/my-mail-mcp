@@ -44,12 +44,17 @@ With more than one account configured, every tool except `list_accounts` require
 | `rename_folder` | `folder`, `new_name`, `uid_validity` | Renames a user folder without children |
 | `delete_folder` | `folder`, `uid_validity` | Deletes an empty user folder without children |
 | `send_message` | `to`, `subject`, `body`, optional `cc`, `bcc` | Sends a plain-text email and saves a copy to Sent |
+| `create_draft` | `to`, `subject`, `body`, optional `cc`, `bcc`, `account` | Saves a plain-text draft (`\Draft`) to the Drafts folder; never sends. Returns folder, `uid`, `uid_validity` |
+| `update_draft` | `uid`, `uid_validity`, optional `to`, `subject`, `body`, `cc`, `bcc`, `account` | Replaces a draft (omitted fields kept): appends the new one first, then removes the old; returns new identifiers; never sends |
+| `send_draft` | `uid`, `uid_validity`, optional `account` | Sends a saved draft after user approval; removes it from Drafts only after a successful send |
 | `reply_message` | `folder`, `uid`, `uid_validity`, `body`, optional `reply_all`, `cc` | Threaded reply quoting the original |
 | `forward_message` | `folder`, `uid`, `uid_validity`, `to`, optional `body`, `cc` | Inline forward; attachments are listed, not sent |
 
 Sending is irreversible. Tools advertise `destructiveHint` so clients can ask for
 confirmation; the server also limits messages to 20 recipients and rejects header
-injection. Set `sent_folder` on the account if the Sent folder is not detected. The sender
+injection. Set `sent_folder` (or `drafts_folder` for drafts) on the account if the folder is not detected.
+Drafts live in the Drafts folder, so they can be reviewed, edited and sent from Yahoo Mail itself. If a draft send fails ambiguously the draft is kept; check Sent before retrying.
+If the old draft cannot be removed after `update_draft` (no UIDPLUS support or an error), the result reports `previous_draft_removed: false`. The sender
 is always the configured mailbox.
 
 `since` (inclusive) and `before` (exclusive) take `YYYY-MM-DD` and match whole days in the
@@ -295,7 +300,7 @@ To add a mailbox, append an entry with a unique `id` and restart the server.
 
 Required per account: `id` (letters, digits, `_`, `.`, `-`), `username`, `password`.
 Optional: `imap_host`, `imap_port`, `smtp_host`, `smtp_port`, `smtp_starttls`,
-`archive_folder`, `trash_folder`, `sent_folder` (defaults match Yahoo) and
+`archive_folder`, `trash_folder`, `sent_folder`, `drafts_folder` (defaults match Yahoo) and
 `save_sent_copy` (default `true`; set `false` for Gmail, whose SMTP files sent mail itself).
 
 - Call `list_accounts`, then pass `account` to every other tool. Without it the call is

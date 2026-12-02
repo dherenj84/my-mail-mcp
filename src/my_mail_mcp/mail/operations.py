@@ -213,6 +213,8 @@ class MailboxOperations:
         configured = [
             self.mail.settings.archive_folder,
             self.mail.settings.trash_folder,
+            self.mail.settings.sent_folder,
+            self.mail.settings.drafts_folder,
         ]
         configured.extend(
             client.find_special_folder(flag)

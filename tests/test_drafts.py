@@ -1,0 +1,213 @@
+from email import policy
+from email.parser import BytesParser
+from unittest.mock import MagicMock
+
+import pytest
+from imapclient.imapclient import DRAFTS
+
+from my_mail_mcp.config import Settings
+from my_mail_mcp.mail.sending import MailSender
+from my_mail_mcp.mail.service import MailService
+
+DRAFT = (
+    b"From: test@example.com\r\nTo: a@example.org\r\nBcc: hidden@example.org\r\n"
+    b"Subject: Old\r\nMessage-ID: <d1@example.com>\r\nIn-Reply-To: <p@example.org>\r\n"
+    b"\r\nOld body\r\n"
+)
+
+
+def make_sender(monkeypatch, account="default", **extra):
+    mail = MailService(
+        Settings(
+            _env_file=None,
+            mail_accounts=[
+                {"id": account, "username": "test@example.com", "password": "secret"}
+                | extra
+            ],
+            mcp_auth_token="x" * 32,
+        ).accounts()[account]
+    )
+    client = MagicMock()
+    client.select_folder.return_value = {b"UIDVALIDITY": 5, b"READ-WRITE": True}
+    client.find_special_folder.side_effect = lambda flag: (
+        "Drafts Box" if flag == DRAFTS else None
+    )
+    client.append.return_value = "[APPENDUID 5 9] Append completed"
+    client.has_capability.return_value = True
+    client.fetch.side_effect = lambda uids, items: (
+        {7: {b"FLAGS": (rb"\Draft",), b"RFC822.SIZE": len(DRAFT)}}
+        if "FLAGS" in items
+        else {7: {b"BODY[]": DRAFT}}
+    )
+    context = MagicMock()
+    context.__enter__.return_value = client
+    monkeypatch.setattr(mail, "connection", lambda: context)
+    smtp = MagicMock()
+    smtp.__enter__.return_value = smtp
+    monkeypatch.setattr(
+        "my_mail_mcp.mail.sending.smtplib.SMTP_SSL", lambda *a, **k: smtp
+    )
+    return MailSender(mail), smtp, client
+
+
+@pytest.fixture
+def drafts(monkeypatch):
+    return make_sender(monkeypatch)
+
+
+def appended(client):
+    args, kwargs = client.append.call_args
+    return args[0], BytesParser(policy=policy.default).parsebytes(args[1]), kwargs
+
+
+def test_create_uses_special_use_folder_and_draft_flag(drafts):
+    sending, smtp, client = drafts
+    result = sending.create_draft(
+        ["a@example.org"], "Hi", "Body", bcc=["b@example.org"]
+    )
+    folder, message, kwargs = appended(client)
+    assert folder == "Drafts Box"
+    assert r"\Draft" in kwargs["flags"]
+    assert message["To"] == "a@example.org"
+    assert message["Bcc"] == "b@example.org"
+    assert message["Subject"] == "Hi"
+    assert message.get_content().strip() == "Body"
+    assert (result["folder"], result["uid"], result["uid_validity"]) == (
+        "Drafts Box",
+        9,
+        5,
+    )
+    assert result["sent"] is False
+    smtp.send_message.assert_not_called()
+
+
+def test_create_prefers_configured_folder(monkeypatch):
+    sending, _, client = make_sender(monkeypatch, drafts_folder="My Drafts")
+    sending.create_draft(["a@example.org"], "Hi", "Body")
+    assert client.append.call_args.args[0] == "My Drafts"
+
+
+def test_create_falls_back_to_drafts_and_searches_without_uidplus(drafts):
+    sending, _, client = drafts
+    client.find_special_folder.side_effect = lambda flag: None
+    client.append.return_value = "Append completed"
+    client.search.return_value = [12]
+    result = sending.create_draft(["a@example.org"], "Hi", "Body")
+    assert client.append.call_args.args[0] == "Drafts"
+    assert (result["uid"], result["uid_validity"]) == (12, 5)
+
+
+@pytest.mark.parametrize("to", [[], ["bad"], ["a@b.c\r\nBcc: x@y.z"]])
+def test_create_rejects_bad_recipients(drafts, to):
+    sending, _, client = drafts
+    with pytest.raises(ValueError):
+        sending.create_draft(to, "Hi", "Body")
+    client.append.assert_not_called()
+
+
+def test_accounts_are_isolated(monkeypatch):
+    first, _, first_client = make_sender(monkeypatch, "one")
+    _, _, second_client = make_sender(monkeypatch, "two")
+    first.create_draft(["a@example.org"], "Hi", "Body")
+    first_client.append.assert_called_once()
+    second_client.append.assert_not_called()
+
+
+def test_update_appends_before_removing_and_preserves_headers(drafts):
+    sending, smtp, client = drafts
+    calls = []
+    client.append.side_effect = lambda *a, **k: (
+        calls.append("append") or ("[APPENDUID 5 10] ok")
+    )
+    client.uid_expunge.side_effect = lambda uids: calls.append("expunge")
+    result = sending.update_draft(7, 5, subject="New")
+    _, message, kwargs = appended(client)
+    assert calls == ["append", "expunge"]
+    assert r"\Draft" in kwargs["flags"]
+    assert message["Subject"] == "New"
+    assert message["To"] == "a@example.org"
+    assert message["Bcc"] == "hidden@example.org"
+    assert message["Message-ID"] == "<d1@example.com>"
+    assert message["In-Reply-To"] == "<p@example.org>"
+    assert message.get_content().strip() == "Old body"
+    client.uid_expunge.assert_called_once_with([7])
+    assert result["uid"] == 10 and result["previous_draft_removed"] is True
+    smtp.send_message.assert_not_called()
+
+
+def test_update_append_failure_keeps_old_draft(drafts):
+    sending, _, client = drafts
+    client.append.side_effect = OSError("boom")
+    with pytest.raises(OSError):
+        sending.update_draft(7, 5, body="New")
+    client.add_flags.assert_not_called()
+    client.uid_expunge.assert_not_called()
+
+
+def test_update_removal_failure_still_reports_new_draft(drafts):
+    sending, _, client = drafts
+    client.uid_expunge.side_effect = OSError("boom")
+    result = sending.update_draft(7, 5, body="New")
+    assert result["previous_draft_removed"] is False and result["uid"] == 9
+
+
+def test_update_without_uidplus_does_not_expunge(drafts):
+    sending, _, client = drafts
+    client.has_capability.return_value = False
+    result = sending.update_draft(7, 5, body="New")
+    client.uid_expunge.assert_not_called()
+    assert result["previous_draft_removed"] is False
+
+
+def test_update_rejects_stale_uid_validity_and_non_drafts(drafts):
+    sending, _, client = drafts
+    with pytest.raises(ValueError, match="Folder identifiers changed"):
+        sending.update_draft(7, 6, body="New")
+    client.fetch.side_effect = lambda uids, items: {
+        7: {b"FLAGS": (rb"\Seen",), b"RFC822.SIZE": 10}
+    }
+    with pytest.raises(ValueError, match="not a draft"):
+        sending.update_draft(7, 5, body="New")
+    client.append.assert_not_called()
+
+
+def test_send_draft_sends_then_removes_it(drafts):
+    sending, smtp, client = drafts
+    result = sending.send_draft(7, 5)
+    message = smtp.send_message.call_args.args[0]
+    assert smtp.send_message.call_args.kwargs["to_addrs"] == [
+        "a@example.org",
+        "hidden@example.org",
+    ]
+    assert message["Bcc"] is None
+    assert message["From"] == "test@example.com"
+    client.uid_expunge.assert_called_once_with([7])
+    assert result["sent"] and result["draft_removed"] is True
+
+
+def test_send_failure_keeps_draft(drafts):
+    sending, smtp, client = drafts
+    smtp.send_message.side_effect = OSError("boom")
+    with pytest.raises(OSError):
+        sending.send_draft(7, 5)
+    client.uid_expunge.assert_not_called()
+    client.add_flags.assert_not_called()
+
+
+def test_send_succeeds_even_if_draft_removal_fails(drafts):
+    sending, _, client = drafts
+    client.uid_expunge.side_effect = OSError("boom")
+    result = sending.send_draft(7, 5)
+    assert result["sent"] is True and result["draft_removed"] is False
+
+
+def test_send_rejects_stale_or_non_draft_without_sending(drafts):
+    sending, smtp, client = drafts
+    with pytest.raises(ValueError, match="Folder identifiers changed"):
+        sending.send_draft(7, 6)
+    client.fetch.side_effect = lambda uids, items: {
+        7: {b"FLAGS": (rb"\Seen",), b"RFC822.SIZE": 10}
+    }
+    with pytest.raises(ValueError, match="not a draft"):
+        sending.send_draft(7, 5)
+    smtp.send_message.assert_not_called()
