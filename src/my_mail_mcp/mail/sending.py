@@ -1,6 +1,7 @@
 """Outgoing mail: send, reply and forward over SMTP, with a copy saved to Sent."""
 
 import logging
+import re
 import smtplib
 import ssl
 import time
@@ -10,7 +11,7 @@ from email.parser import BytesParser
 from email.utils import formatdate, getaddresses, make_msgid, parseaddr
 
 import certifi
-from imapclient.imapclient import SENT
+from imapclient.imapclient import DRAFTS, SENT
 
 from my_mail_mcp.mail.service import MailService
 
@@ -235,3 +236,182 @@ class MailSender:
         result = self._deliver(message, to_list + cc_list)
         result["attachments_omitted"] = attachments
         return result
+
+    def _drafts_folder(self, client) -> str:
+        return (
+            self.mail.settings.drafts_folder
+            or client.find_special_folder(DRAFTS)
+            or "Drafts"
+        )
+
+    def _append_draft(self, client, folder: str, message: EmailMessage) -> dict:
+        response = client.append(
+            folder, message.as_bytes(), flags=[r"\Draft", r"\Seen"]
+        )
+        if isinstance(response, bytes):
+            response = response.decode(errors="replace")
+        found = re.search(r"APPENDUID (\d+) (\d+)", str(response))
+        uid = uid_validity = None
+        if found:
+            uid_validity, uid = int(found.group(1)), int(found.group(2))
+        else:
+            # Servers without UIDPLUS: locate the new message by its unique Message-ID.
+            selected = client.select_folder(folder, readonly=True)
+            hits = client.search(["HEADER", "Message-ID", str(message["Message-ID"])])
+            if len(hits) == 1:
+                uid, uid_validity = hits[0], selected[b"UIDVALIDITY"]
+        return {
+            "folder": folder,
+            "uid": uid,
+            "uid_validity": uid_validity,
+            "message_id": message["Message-ID"],
+            "to": message["To"],
+            "cc": message.get("Cc"),
+            "bcc": message.get("Bcc"),
+            "subject": message["Subject"],
+        }
+
+    def _load_draft(
+        self, client, uid: int, uid_validity: int, readonly: bool
+    ) -> tuple[str, EmailMessage]:
+        if type(uid) is not int or uid <= 0:
+            raise ValueError("uid must be positive")
+        folder = self._drafts_folder(client)
+        selected = client.select_folder(folder, readonly=readonly)
+        if selected[b"UIDVALIDITY"] != uid_validity:
+            raise ValueError(
+                "Folder identifiers changed; search the Drafts folder again"
+            )
+        if not readonly and selected.get(b"READ-WRITE") is False:
+            raise ValueError("Drafts folder is read-only")
+        info = client.fetch([uid], ["FLAGS", "RFC822.SIZE"])
+        if uid not in info:
+            raise ValueError("Draft not found; search the Drafts folder again")
+        flags = {bytes(f).lower() for f in info[uid][b"FLAGS"]}
+        if rb"\draft" not in flags:
+            raise ValueError("Message is not a draft")
+        if info[uid][b"RFC822.SIZE"] > MAX_ORIGINAL_BYTES:
+            raise ValueError("Draft exceeds the 10 MiB limit")
+        raw = client.fetch([uid], ["BODY.PEEK[]"])
+        if uid not in raw or b"BODY[]" not in raw[uid]:
+            raise ValueError("Draft no longer available; search again")
+        message = BytesParser(policy=policy.SMTP, _class=EmailMessage).parsebytes(
+            raw[uid][b"BODY[]"]
+        )
+        return folder, message
+
+    @staticmethod
+    def _remove_draft(client, uid: int) -> bool:
+        # Only UID EXPUNGE is safe; an unscoped EXPUNGE would delete unrelated mail.
+        client.add_flags([uid], [r"\Deleted"], silent=True)
+        if not client.has_capability("UIDPLUS"):
+            return False
+        client.uid_expunge([uid])
+        return True
+
+    def create_draft(
+        self,
+        to: list[str],
+        subject: str,
+        body: str,
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+    ) -> dict:
+        to_list = self._addresses(to, "to")
+        cc_list = self._addresses(cc, "cc")
+        bcc_list = self._addresses(bcc, "bcc")
+        message = self._build(to_list, cc_list, bcc_list, subject, body)
+        if bcc_list:
+            message["Bcc"] = ", ".join(bcc_list)
+        with self.mail.connection() as client:
+            result = self._append_draft(client, self._drafts_folder(client), message)
+        return {"operation": "create_draft", "sent": False, **result}
+
+    def update_draft(
+        self,
+        uid: int,
+        uid_validity: int,
+        to: list[str] | None = None,
+        subject: str | None = None,
+        body: str | None = None,
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
+    ) -> dict:
+        """Replace a draft; omitted fields keep their value, an empty list clears cc/bcc."""
+        to_list = None if to is None else self._addresses(to, "to")
+        cc_list = None if cc is None else self._addresses(cc, "cc")
+        bcc_list = None if bcc is None else self._addresses(bcc, "bcc")
+        with self.mail.connection() as client:
+            folder, old = self._load_draft(client, uid, uid_validity, readonly=False)
+            if any(old.iter_attachments()):
+                raise ValueError(
+                    "Drafts with attachments must be edited in the mailbox itself"
+                )
+            if body is None:
+                plain = old.get_body(preferencelist=("plain",))
+                if plain is None:
+                    raise ValueError("Draft has no plain-text body; provide body")
+                body = plain.get_content()
+
+            def current(name: str) -> list[str]:
+                return self._addresses([str(v) for v in old.get_all(name, [])], name)
+
+            message = self._build(
+                current("To") if to_list is None else to_list,
+                current("Cc") if cc_list is None else cc_list,
+                current("Bcc") if bcc_list is None else bcc_list,
+                str(old.get("Subject", "")) if subject is None else subject,
+                body,
+            )
+            bcc_final = current("Bcc") if bcc_list is None else bcc_list
+            if bcc_final:
+                message["Bcc"] = ", ".join(bcc_final)
+            for name in ("Message-ID", "In-Reply-To", "References"):
+                if old.get(name):
+                    del message[name]
+                    message[name] = str(old[name])
+            # Append first: if it fails the original draft is untouched.
+            result = self._append_draft(client, folder, message)
+            removed = False
+            try:
+                client.select_folder(folder, readonly=False)
+                removed = self._remove_draft(client, uid)
+            except Exception:
+                logger.exception("Previous draft could not be removed")
+        return {
+            "operation": "update_draft",
+            "sent": False,
+            "previous_draft_removed": removed,
+            **result,
+        }
+
+    def send_draft(self, uid: int, uid_validity: int) -> dict:
+        with self.mail.connection() as client:
+            folder, message = self._load_draft(client, uid, uid_validity, readonly=True)
+        recipients = []
+        for name in ("To", "Cc", "Bcc"):
+            recipients += self._addresses(
+                [str(v) for v in message.get_all(name, [])], name
+            )
+        if not message.get_all("To"):
+            raise ValueError("Draft needs at least one recipient in To")
+        if len(recipients) > MAX_RECIPIENTS:
+            raise ValueError(f"At most {MAX_RECIPIENTS} recipients are allowed")
+        sender = self.mail.settings.username
+        for name in ("Bcc", "From", "Date"):
+            del message[name]
+        message["From"] = sender
+        message["Date"] = formatdate(localtime=True)
+        if not message.get("Message-ID"):
+            message["Message-ID"] = make_msgid(domain=sender.rpartition("@")[2] or None)
+        # Any exception here may mean the message was delivered, so the draft is kept.
+        result = self._deliver(message, recipients)
+        removed = False
+        try:
+            with self.mail.connection() as client:
+                selected = client.select_folder(folder, readonly=False)
+                if selected[b"UIDVALIDITY"] == uid_validity:
+                    removed = self._remove_draft(client, uid)
+        except Exception:
+            logger.exception("Sent draft could not be removed from Drafts")
+        return {**result, "draft_removed": removed}
