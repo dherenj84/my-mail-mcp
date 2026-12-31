@@ -54,6 +54,8 @@ Sending is irreversible. Tools advertise `destructiveHint` so clients can ask fo
 confirmation; the server also limits messages to 20 recipients and rejects header
 injection. Set `sent_folder` (or `drafts_folder` for drafts) on the account if the folder is not detected.
 Drafts live in the Drafts folder, so they can be reviewed, edited and sent from Yahoo Mail itself. Yahoo may omit the `\Draft` flag, so messages in its detected special-use Drafts folder are treated as drafts even without it; messages marked `\Deleted` are rejected. Other folders and providers still require the `\Draft` flag. If a draft send fails ambiguously the draft is kept; check Sent before retrying.
+Review To, Cc and Bcc from `read_message` before approving a draft send. If SMTP refuses some recipients, the result lists accepted and refused recipients and retains the draft; do not resend to recipients who already accepted delivery. `update_draft` rejects drafts with attachments, and requires an explicit plain-text replacement body for HTML drafts.
+Concurrent update and send operations on the same draft are rejected within one server process. This does not coordinate across processes or server instances; run only one server process for a mailbox when using drafts, and check Sent before retrying an ambiguous send.
 If the old draft cannot be removed after `update_draft` (no UIDPLUS support or an error), the result reports `previous_draft_removed: false`. The sender
 is always the configured mailbox.
 

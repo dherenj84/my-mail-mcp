@@ -1,5 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from email import policy
+from email.message import EmailMessage
 from email.parser import BytesParser
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
@@ -44,6 +47,7 @@ def make_sender(monkeypatch, account="default", **extra):
     monkeypatch.setattr(mail, "connection", lambda: context)
     smtp = MagicMock()
     smtp.__enter__.return_value = smtp
+    smtp.send_message.return_value = {}
     monkeypatch.setattr(
         "my_mail_mcp.mail.sending.smtplib.SMTP_SSL", lambda *a, **k: smtp
     )
@@ -229,6 +233,15 @@ def test_send_draft_sends_then_removes_it(drafts):
     assert result["sent"] and result["draft_removed"] is True
 
 
+def test_send_draft_removes_internal_append_marker(drafts):
+    sending, smtp, client = drafts
+    message = BytesParser(policy=policy.default).parsebytes(DRAFT)
+    message["X-My-Mail-MCP-Append-ID"] = "test-marker"
+    use_original(client, message)
+    sending.send_draft(7, 5)
+    assert smtp.send_message.call_args.args[0]["X-My-Mail-MCP-Append-ID"] is None
+
+
 def test_send_failure_keeps_draft(drafts):
     sending, smtp, client = drafts
     smtp.send_message.side_effect = OSError("boom")
@@ -250,3 +263,136 @@ def test_send_rejects_stale_without_sending(drafts):
     with pytest.raises(ValueError, match="Folder identifiers changed"):
         sending.send_draft(7, 6)
     smtp.send_message.assert_not_called()
+
+
+def use_original(client, message):
+    raw = message.as_bytes()
+    client.fetch.side_effect = lambda uids, items: (
+        {7: {b"FLAGS": (rb"\Draft",), b"RFC822.SIZE": len(raw)}}
+        if "FLAGS" in items
+        else {7: {b"BODY[]": raw}}
+    )
+
+
+@pytest.mark.parametrize("kind", ["single", "nested"])
+def test_update_rejects_single_or_nested_attachments(drafts, kind):
+    sending, _, client = drafts
+    message = EmailMessage()
+    message["To"] = "a@example.org"
+    if kind == "single":
+        message.set_content("attached")
+        message.add_header("Content-Disposition", "attachment", filename="note.txt")
+    else:
+        message.set_content("plain")
+        message.add_alternative('<img src="cid:logo">', subtype="html")
+        message.get_payload()[1].add_related(
+            b"logo", maintype="image", subtype="png", cid="logo"
+        )
+    use_original(client, message)
+    with pytest.raises(ValueError, match="attachments"):
+        sending.update_draft(7, 5, subject="New")
+    client.append.assert_not_called()
+    client.uid_expunge.assert_not_called()
+
+
+def test_update_rejects_html_if_body_is_omitted(drafts):
+    sending, _, client = drafts
+    message = EmailMessage()
+    message["To"] = "a@example.org"
+    message.set_content("plain")
+    message.add_alternative("<b>Important</b>", subtype="html")
+    use_original(client, message)
+    with pytest.raises(ValueError, match="HTML"):
+        sending.update_draft(7, 5, subject="New")
+    client.append.assert_not_called()
+
+
+def test_update_preserves_omitted_recipient_headers_and_reply_to(drafts):
+    sending, _, client = drafts
+    message = EmailMessage()
+    message["To"] = "Alice Example <a@example.org>"
+    message["Cc"] = "Carol Example <c@example.org>"
+    message["Bcc"] = "Bob Example <b@example.org>"
+    message["Reply-To"] = "Replies <reply@example.org>"
+    message.set_content("Body")
+    use_original(client, message)
+    sending.update_draft(7, 5, subject="New")
+    _, replacement, _ = appended(client)
+    for name in ("To", "Cc", "Bcc", "Reply-To"):
+        assert str(replacement[name]) == str(message[name])
+
+
+def test_update_preserves_original_if_folder_identifiers_change_after_append(drafts):
+    sending, _, client = drafts
+    client.select_folder.side_effect = [
+        {b"UIDVALIDITY": 5, b"READ-WRITE": True},
+        {b"UIDVALIDITY": 6, b"READ-WRITE": True},
+    ]
+    result = sending.update_draft(7, 5, subject="New")
+    assert result["previous_draft_removed"] is False
+    client.add_flags.assert_not_called()
+    client.uid_expunge.assert_not_called()
+
+
+def test_update_without_appenduid_finds_replacement_by_unique_marker(drafts):
+    sending, _, client = drafts
+    client.append.return_value = "Append completed"
+    client.search.return_value = [9]
+    result = sending.update_draft(7, 5, subject="New")
+    _, replacement, _ = appended(client)
+    search = client.search.call_args.args[0]
+    assert search[0:2] == ["HEADER", "X-My-Mail-MCP-Append-ID"]
+    assert search[2] == replacement["X-My-Mail-MCP-Append-ID"]
+    assert replacement["Message-ID"] == "<d1@example.com>"
+    assert (result["uid"], result["uid_validity"]) == (9, 5)
+
+
+@pytest.mark.parametrize("hits", [[], [7, 9]])
+def test_unidentified_replacement_does_not_remove_original(drafts, hits):
+    sending, _, client = drafts
+    client.append.return_value = "Append completed"
+    client.search.return_value = hits
+    with pytest.raises(ValueError, match="saved.*identif"):
+        sending.update_draft(7, 5, subject="New")
+    client.add_flags.assert_not_called()
+    client.uid_expunge.assert_not_called()
+
+
+def test_partial_draft_send_reports_refusals_and_keeps_draft(drafts):
+    sending, smtp, client = drafts
+    smtp.send_message.return_value = {"hidden@example.org": (550, b"refused")}
+    result = sending.send_draft(7, 5)
+    assert result["sent"] is True
+    assert result["accepted_recipients"] == ["a@example.org"]
+    assert result["refused_recipients"] == ["hidden@example.org"]
+    assert result["draft_removed"] is False
+    client.uid_expunge.assert_not_called()
+    client.add_flags.assert_not_called()
+
+
+@pytest.mark.parametrize("second_operation", ["send", "update"])
+def test_concurrent_draft_operations_are_rejected(monkeypatch, second_operation):
+    sending, smtp, _ = make_sender(monkeypatch)
+    other = MailSender(sending.mail)
+    entered, finish = Event(), Event()
+    real_load = sending._load_draft
+
+    def blocked_load(*args, **kwargs):
+        entered.set()
+        assert finish.wait(5)
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(sending, "_load_draft", blocked_load)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(sending.send_draft, 7, 5)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(ValueError, match="in progress"):
+                if second_operation == "send":
+                    other.send_draft(7, 5)
+                else:
+                    other.update_draft(7, 5, subject="New")
+        finally:
+            finish.set()
+        future.result(timeout=5)
+    smtp.send_message.assert_called_once()

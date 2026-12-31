@@ -2,7 +2,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 from imapclient import IMAPClient
-from imapclient.imapclient import ARCHIVE, TRASH
+from imapclient.imapclient import ARCHIVE, SENT, TRASH
 
 from my_mail_mcp.config import Settings
 from my_mail_mcp.mail.operations import MailboxOperations
@@ -320,3 +320,28 @@ def test_copy_then_delete_failure_does_not_expunge_or_retry(mailbox):
     client.copy.assert_called_once_with([7], "Work")
     client.uid_expunge.assert_not_called()
     client.expunge.assert_not_called()
+
+
+@pytest.mark.parametrize("folder", ["Sent", "Drafts"])
+@pytest.mark.parametrize("method", ["rename_folder", "delete_folder"])
+def test_resolved_fallback_sent_and_drafts_are_protected(mailbox, folder, method):
+    ops, client = mailbox
+    client.list_folders.return_value.append(((), b"/", folder))
+    with pytest.raises(ValueError, match="System folders"):
+        if method == "rename_folder":
+            ops.rename_folder(folder, "Renamed", 5)
+        else:
+            ops.delete_folder(folder, 5)
+    client.rename_folder.assert_not_called()
+    client.delete_folder.assert_not_called()
+
+
+def test_discovered_sent_folder_stays_protected_with_override(mailbox):
+    ops, client = mailbox
+    ops.mail.settings.sent_folder = "Other"
+    client.find_special_folder.side_effect = lambda flag: (
+        "Work" if flag == SENT else None
+    )
+    with pytest.raises(ValueError, match="System folders"):
+        ops.delete_folder("Work", 5)
+    client.delete_folder.assert_not_called()
