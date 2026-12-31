@@ -288,7 +288,13 @@ class MailSender:
         if uid not in info:
             raise ValueError("Draft not found; search the Drafts folder again")
         flags = {bytes(f).lower() for f in info[uid][b"FLAGS"]}
-        if rb"\draft" not in flags:
+        if rb"\deleted" in flags:
+            raise ValueError("Draft is marked for deletion")
+        # Yahoo may omit \Draft even for messages in its special-use Drafts folder.
+        if rb"\draft" not in flags and (
+            self.mail.settings.imap_host.casefold() != "imap.mail.yahoo.com"
+            or client.find_special_folder(DRAFTS) != folder
+        ):
             raise ValueError("Message is not a draft")
         if info[uid][b"RFC822.SIZE"] > MAX_ORIGINAL_BYTES:
             raise ValueError("Draft exceeds the 10 MiB limit")

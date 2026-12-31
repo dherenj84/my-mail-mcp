@@ -53,7 +53,7 @@ With more than one account configured, every tool except `list_accounts` require
 Sending is irreversible. Tools advertise `destructiveHint` so clients can ask for
 confirmation; the server also limits messages to 20 recipients and rejects header
 injection. Set `sent_folder` (or `drafts_folder` for drafts) on the account if the folder is not detected.
-Drafts live in the Drafts folder, so they can be reviewed, edited and sent from Yahoo Mail itself. If a draft send fails ambiguously the draft is kept; check Sent before retrying.
+Drafts live in the Drafts folder, so they can be reviewed, edited and sent from Yahoo Mail itself. Yahoo may omit the `\Draft` flag, so messages in its detected special-use Drafts folder are treated as drafts even without it; messages marked `\Deleted` are rejected. Other folders and providers still require the `\Draft` flag. If a draft send fails ambiguously the draft is kept; check Sent before retrying.
 If the old draft cannot be removed after `update_draft` (no UIDPLUS support or an error), the result reports `previous_draft_removed: false`. The sender
 is always the configured mailbox.
 

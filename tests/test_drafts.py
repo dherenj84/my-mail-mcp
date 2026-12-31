@@ -159,16 +159,60 @@ def test_update_without_uidplus_does_not_expunge(drafts):
     assert result["previous_draft_removed"] is False
 
 
-def test_update_rejects_stale_uid_validity_and_non_drafts(drafts):
+def test_update_rejects_stale_uid_validity(drafts):
     sending, _, client = drafts
     with pytest.raises(ValueError, match="Folder identifiers changed"):
         sending.update_draft(7, 6, body="New")
-    client.fetch.side_effect = lambda uids, items: {
-        7: {b"FLAGS": (rb"\Seen",), b"RFC822.SIZE": 10}
-    }
-    with pytest.raises(ValueError, match="not a draft"):
-        sending.update_draft(7, 5, body="New")
     client.append.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["update", "send"])
+def test_yahoo_special_use_drafts_can_lack_draft_flag(drafts, operation):
+    sending, smtp, client = drafts
+    client.fetch.side_effect = lambda uids, items: (
+        {7: {b"FLAGS": (rb"\Seen",), b"RFC822.SIZE": len(DRAFT)}}
+        if "FLAGS" in items
+        else {7: {b"BODY[]": DRAFT}}
+    )
+    if operation == "update":
+        result = sending.update_draft(7, 5, subject="New")
+        assert result["sent"] is False
+        smtp.send_message.assert_not_called()
+    else:
+        result = sending.send_draft(7, 5)
+        assert result["sent"] is True
+        smtp.send_message.assert_called_once()
+    client.uid_expunge.assert_called_once_with([7])
+
+
+@pytest.mark.parametrize("operation", ["update", "send"])
+@pytest.mark.parametrize(
+    "case", ["other_provider", "custom_folder", "deleted", "deleted_draft"]
+)
+def test_rejects_untrusted_or_deleted_unflagged_messages(monkeypatch, operation, case):
+    settings = {}
+    if case == "other_provider":
+        settings["imap_host"] = "imap.example.org"
+    elif case == "custom_folder":
+        settings["drafts_folder"] = "Other"
+    sending, smtp, client = make_sender(monkeypatch, **settings)
+    if case == "deleted_draft":
+        flags = (rb"\Draft", rb"\Deleted")
+    elif case == "deleted":
+        flags = (rb"\Seen", rb"\Deleted")
+    else:
+        flags = (rb"\Seen",)
+    client.fetch.side_effect = lambda uids, items: {
+        7: {b"FLAGS": flags, b"RFC822.SIZE": len(DRAFT)}
+    }
+    with pytest.raises(ValueError):
+        if operation == "update":
+            sending.update_draft(7, 5, body="New")
+        else:
+            sending.send_draft(7, 5)
+    client.append.assert_not_called()
+    client.uid_expunge.assert_not_called()
+    smtp.send_message.assert_not_called()
 
 
 def test_send_draft_sends_then_removes_it(drafts):
@@ -201,13 +245,8 @@ def test_send_succeeds_even_if_draft_removal_fails(drafts):
     assert result["sent"] is True and result["draft_removed"] is False
 
 
-def test_send_rejects_stale_or_non_draft_without_sending(drafts):
-    sending, smtp, client = drafts
+def test_send_rejects_stale_without_sending(drafts):
+    sending, smtp, _ = drafts
     with pytest.raises(ValueError, match="Folder identifiers changed"):
         sending.send_draft(7, 6)
-    client.fetch.side_effect = lambda uids, items: {
-        7: {b"FLAGS": (rb"\Seen",), b"RFC822.SIZE": 10}
-    }
-    with pytest.raises(ValueError, match="not a draft"):
-        sending.send_draft(7, 5)
     smtp.send_message.assert_not_called()
