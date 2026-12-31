@@ -139,7 +139,10 @@ def create_server(settings: Settings) -> FastMCP:
     def read_message(
         folder: str, uid: int, uid_validity: int, account: str | None = None
     ) -> dict:
-        """Read a message without changing its read status. Body output is limited to 100,000 characters."""
+        """Read a message without changing its read status, including To, Cc and Bcc.
+
+        Body output is limited to 100,000 characters. Review all recipients before sending.
+        """
         try:
             return pick(services, account).read_message(folder, uid, uid_validity)
         except ValueError as exc:

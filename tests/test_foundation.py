@@ -69,6 +69,9 @@ def test_mcp_discovery():
                 "send_message",
                 "reply_message",
                 "forward_message",
+                "create_draft",
+                "update_draft",
+                "send_draft",
             }
             read_tools = {
                 "list_accounts",
@@ -139,7 +142,7 @@ def test_authenticated_http_discovery_and_tool_call(monkeypatch):
             },
         )
         assert response.status_code == 200
-        assert len(response.json()["result"]["tools"]) == 18
+        assert len(response.json()["result"]["tools"]) == 21
         response = client.post(
             "/mcp/",
             headers=headers,

@@ -98,6 +98,35 @@ def test_read_uses_peek_and_returns_attachment_metadata(mailbox):
     client.select_folder.assert_called_once_with("INBOX", readonly=True)
 
 
+def test_read_includes_all_draft_recipients(mailbox):
+    service, client = mailbox
+    message = EmailMessage()
+    message["To"] = "a@example.org"
+    message["Cc"] = "c@example.org"
+    message["Bcc"] = "b@example.org"
+    message.set_content("Body")
+    raw = message.as_bytes()
+    client.fetch.side_effect = [{7: {b"RFC822.SIZE": len(raw)}}, {7: {b"BODY[]": raw}}]
+    result = service.read_message("Drafts", 7, 5)
+    assert (result["to"], result["cc"], result["bcc"]) == (
+        "a@example.org",
+        "c@example.org",
+        "b@example.org",
+    )
+
+
+def test_read_includes_repeated_recipient_headers(mailbox):
+    service, client = mailbox
+    raw = (
+        b"To: a@example.org\r\nTo: second@example.org\r\n"
+        b"Bcc: first@example.org\r\nBcc: second@example.org\r\n\r\nBody"
+    )
+    client.fetch.side_effect = [{7: {b"RFC822.SIZE": len(raw)}}, {7: {b"BODY[]": raw}}]
+    result = service.read_message("Drafts", 7, 5)
+    assert result["to"] == "a@example.org, second@example.org"
+    assert result["bcc"] == "first@example.org, second@example.org"
+
+
 def test_oversize_message_rejected_before_body_download(mailbox):
     service, client = mailbox
     client.fetch.return_value = {7: {b"RFC822.SIZE": 11 * 1024 * 1024}}

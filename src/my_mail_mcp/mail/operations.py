@@ -213,10 +213,19 @@ class MailboxOperations:
         configured = [
             self.mail.settings.archive_folder,
             self.mail.settings.trash_folder,
+            self.mail.settings.sent_folder,
+            self.mail.settings.drafts_folder,
         ]
-        configured.extend(
-            client.find_special_folder(flag)
+        special = {
+            flag: client.find_special_folder(flag)
             for flag in (ARCHIVE, TRASH, SENT, DRAFTS, JUNK)
+        }
+        configured.extend(special.values())
+        configured.extend(
+            [
+                self.mail.settings.sent_folder or special[SENT] or "Sent",
+                self.mail.settings.drafts_folder or special[DRAFTS] or "Drafts",
+            ]
         )
         if (
             folder.upper() == "INBOX"

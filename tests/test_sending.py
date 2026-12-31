@@ -38,6 +38,7 @@ def sender(monkeypatch):
     monkeypatch.setattr(mail, "connection", lambda: context)
     smtp = MagicMock()
     smtp.__enter__.return_value = smtp
+    smtp.send_message.return_value = {}
     monkeypatch.setattr(
         "my_mail_mcp.mail.sending.smtplib.SMTP_SSL", lambda *a, **k: smtp
     )
@@ -60,6 +61,14 @@ def test_send_delivers_and_saves_copy(sender):
     assert message["From"] == "test@example.com"
     assert client.append.call_args.args[0] == "Sent Items"
     assert result["sent"] and result["saved_to_sent"]
+
+
+def test_send_deduplicates_envelope_recipients(sender):
+    sending, smtp, _ = sender
+    sending.send_message(
+        ["a@example.org"], "Hi", "Body", cc=["a@example.org"], bcc=["a@example.org"]
+    )
+    assert smtp.send_message.call_args.kwargs["to_addrs"] == ["a@example.org"]
 
 
 def test_sent_copy_failure_does_not_fail_send(sender):

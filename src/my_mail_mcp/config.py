@@ -33,6 +33,7 @@ class Account(BaseModel):
     archive_folder: str | None = None
     trash_folder: str | None = None
     sent_folder: str | None = None
+    drafts_folder: str | None = None
     save_sent_copy: bool = True
     smtp_host: str = "smtp.mail.yahoo.com"
     smtp_port: int = Field(default=465, ge=1, le=65535)
